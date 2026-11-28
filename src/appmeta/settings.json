@@ -1,0 +1,41 @@
+{
+  "format_version": 1,
+  "version": 1,
+  "fields": {
+    "team": {
+      "type": "string",
+      "label": "Team names, separated by commas",
+      "default": "Alice, Bob, Chloe, David, Emma",
+      "max_length": 200
+    },
+    "name": {
+      "type": "string",
+      "label": "Your name, shown on the back (optional)",
+      "default": "",
+      "max_length": 16
+    },
+    "minutes": {
+      "type": "integer",
+      "label": "Default session length (minutes)",
+      "default": 25,
+      "min": 5,
+      "max": 240,
+      "step": 5
+    },
+    "urgent_alert": {
+      "type": "boolean",
+      "label": "Flash the front when someone knocks urgently",
+      "default": true
+    },
+    "show_count": {
+      "type": "boolean",
+      "label": "Show the knock count during a session (off: see them at the end)",
+      "default": true
+    },
+    "show_names": {
+      "type": "boolean",
+      "label": "Show the visitors' names and urgency on the back",
+      "default": true
+    }
+  }
+}

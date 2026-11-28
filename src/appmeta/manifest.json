@@ -1,0 +1,9 @@
+{
+  "format_version": 1,
+  "id": "app.foxanthrope.knock_knock",
+  "name": "Knock Knock",
+  "version": "0.1.0",
+  "api_version": "27.14.0",
+  "description": "A doorbell for your desk: while you focus or step out, teammates leave their name and how urgent it is.",
+  "author": "Foxanthrope"
+}
