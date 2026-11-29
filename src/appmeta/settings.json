@@ -36,6 +36,12 @@
       "type": "boolean",
       "label": "Show the visitors' names and urgency on the back",
       "default": true
+    },
+    "phone_topic": {
+      "type": "string",
+      "label": "Phone alerts: hold OK before a session to set them up. Your own ntfy topic (optional)",
+      "default": "",
+      "max_length": 64
     }
   }
 }

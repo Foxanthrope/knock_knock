@@ -3,6 +3,7 @@ import { loadValues, type SettingsValues } from "@shared/settings";
 import { formatHM } from "@shared/datetime";
 import { generateXpm2 } from "@busy-app/busy-lib";
 import manifest from "./appmeta/manifest.json";
+import { encodeQr, qrLayout, qrToXpm } from "./qr";
 
 /**
  * Knock Knock: a doorbell for your desk, for when you focus and for when you are away.
@@ -14,6 +15,11 @@ import manifest from "./appmeta/manifest.json";
  *
  * Owner: wheel sets the length, OK switches FOCUS / AWAY, START begins, BACK ends the session (you are back), OK clears
  * the list, BACK again quits. Visitor: START (or the wheel) to knock, wheel to choose, START or OK to confirm.
+ *
+ * Phone alerts (optional): hold OK before a session, scan the QR code and subscribe in the free ntfy app. Each knock
+ * (or only the urgent ones) then reaches your phone with three buttons: On my way, In 10 minutes, Later today. The
+ * button you tap comes back to the bar and shows on the back for the visitor. Messages go through ntfy.sh, a free
+ * open-source relay, on a secret topic made by the bar.
  */
 
 const APP = manifest.id;
@@ -27,15 +33,25 @@ const MIN_MINUTES = 5;
 const MAX_MINUTES = 240;
 const OTHER = "OTHER";
 const DEFAULT_TEAM = "Alice, Bob, Chloe, David, Emma";
+const NTFY = "https://ntfy.sh/";
+const PHONE_KEY = "knock_phone";
+const REPLY_MS = 3 * 60000; // how long a reply from your phone stays on the back
+const POLL_MS = 10000; // how often the bar looks for a reply while one may come
+const WAIT_REPLY_MS = 30 * 60000; // a knock sent to your phone can be answered for 30 minutes
+const BACKOFF_MS = 30000; // ntfy.sh asked us to slow down
+const NOTE_MS = 4000;
 
 type Urgency = 0 | 1 | 2;
 type Kind = "focus" | "away";
-type Mode = "setup" | "session" | "who" | "urgency" | "thanks" | "summary";
+type Mode = "setup" | "session" | "who" | "urgency" | "thanks" | "summary" | "phone";
+type Alerts = 0 | 1 | 2; // off, urgent knocks only, every knock
 
 interface Knock {
   at: number; // ms since epoch
   who: string;
   urgency: Urgency;
+  s?: boolean; // sent to your phone
+  r?: number; // your reply from the phone, an index in REPLY
 }
 
 // label: on the back, for the visitor; short: on the 72 px front, where about 12 tiny letters fit.
@@ -43,6 +59,19 @@ const URGENCY: { label: string; short: string; color: string }[] = [
   { label: "CAN WAIT", short: "LATER", color: "#4CD964FF" },
   { label: "TODAY", short: "TODAY", color: "#FFCC00FF" },
   { label: "URGENT", short: "URGENT", color: "#FF453AFF" },
+];
+
+// label: the button on your phone; screen: on the back, for the visitor; short: on the 72 px front.
+const REPLY: { label: string; screen: string; short: string }[] = [
+  { label: "On my way", screen: "ON MY WAY!", short: "ON MY WAY" },
+  { label: "In 10 min", screen: "IN 10 MINUTES", short: "IN 10 MIN" },
+  { label: "Later today", screen: "LATER TODAY", short: "LATER TODAY" },
+];
+
+const ALERTS: { label: string; short: string }[] = [
+  { label: "OFF", short: "OFF" },
+  { label: "URGENT", short: "URGENT ONLY" },
+  { label: "ALL", short: "EVERY KNOCK" },
 ];
 
 // --- Look -----------------------------------------------------------------------------------------
@@ -84,9 +113,24 @@ const DOOR_OPEN = [
   "############",
 ];
 
+const PHONE = [
+  "...######...",
+  "...#....#...",
+  "...######...",
+  "...#....#...",
+  "...#....#...",
+  "...#....#...",
+  "...#....#...",
+  "...#....#...",
+  "...######...",
+  "...#.##.#...",
+  "...######...",
+  "............",
+];
+
 const iconCache: Record<string, string> = {};
 function icon(grid: string[], color: string): string {
-  const key = `${grid === DOOR_OPEN ? "o" : "c"}${color}`;
+  const key = `${grid === DOOR_OPEN ? "o" : grid === PHONE ? "p" : "c"}${color}`;
   if (!iconCache[key]) iconCache[key] = generateXpm2({ palette: { "#": color.slice(0, 7), ".": "none" }, grid });
   return iconCache[key];
 }
@@ -137,6 +181,11 @@ interface State {
   urgentAlert: boolean;
   showCount: boolean;
   showNames: boolean; // the visitors' names and urgency on the back, for the room and for you when you walk back in
+  alerts: Alerts;
+  topic: string; // the ntfy topic your phone subscribes to
+  ownTopic: boolean; // the topic comes from the settings
+  reply: { who: string; code: number; until: number } | null; // your last answer from the phone, shown on the back
+  note: string; // phone screen: what the last test did
 }
 
 const state: State = {
@@ -154,6 +203,11 @@ const state: State = {
   urgentAlert: true,
   showCount: true,
   showNames: true,
+  alerts: 0,
+  topic: "",
+  ownTopic: false,
+  reply: null,
+  note: "",
 };
 
 function maxUrgency(): Urgency | -1 {
@@ -186,7 +240,13 @@ function restore(): boolean {
     if (Array.isArray(s.k)) {
       state.knocks = (s.k as Knock[])
         .filter((k) => k && typeof k.at === "number" && typeof k.who === "string" && (k.urgency === 0 || k.urgency === 1 || k.urgency === 2))
-        .slice(-MAX_KNOCKS);
+        .slice(-MAX_KNOCKS)
+        .map((k) => {
+          const out: Knock = { at: k.at, who: k.who, urgency: k.urgency };
+          if (k.s === true) out.s = true;
+          if (typeof k.r === "number" && k.r >= 0 && k.r < REPLY.length) out.r = k.r;
+          return out;
+        });
     }
     const endAt = typeof s.e === "number" ? s.e : 0;
     if (s.live === true && endAt > 0) {
@@ -200,6 +260,78 @@ function restore(): boolean {
   } catch {
     return false; // a damaged store starts fresh
   }
+}
+
+// Our own random numbers, seeded with the clock: the built-in generator starts the same way every time an app
+// starts on the BUSY Bar, so two bars would otherwise make the same "secret" name.
+let seed = (Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0 || 1;
+function random(): number {
+  seed ^= seed << 13;
+  seed >>>= 0;
+  seed ^= seed >>> 17;
+  seed ^= seed << 5;
+  seed >>>= 0;
+  return seed / 4294967296;
+}
+
+/** A secret topic: "knock" and 12 letters or digits that nobody can guess. */
+function newTopic(): string {
+  const chars = "abcdefghijkmnpqrstuvwxyz23456789";
+  let s = "knock";
+  for (let i = 0; i < 12; i++) s += chars.charAt(Math.floor(random() * chars.length));
+  return s;
+}
+
+/** Phone alerts are set on the bar itself (hold OK): the level and the secret topic are kept apart from sessions. */
+function savePhone(): void {
+  try {
+    localStorage.setItem(PHONE_KEY, JSON.stringify({ a: state.alerts, t: state.ownTopic ? "" : state.topic }));
+  } catch {
+    // the app works without storage
+  }
+}
+
+function restorePhone(): void {
+  try {
+    const raw = localStorage.getItem(PHONE_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as { a?: unknown; t?: unknown };
+      if (p.a === 0 || p.a === 1 || p.a === 2) state.alerts = p.a;
+      if (typeof p.t === "string" && /^knock[a-z0-9]{12}$/.test(p.t)) state.topic = p.t;
+    }
+  } catch {
+    // a damaged store: alerts stay off
+  }
+  if (!state.topic) {
+    state.topic = newTopic();
+    savePhone();
+  }
+}
+
+/** A topic of your own from the settings: ntfy accepts letters, digits, "-" and "_", up to 64. */
+function cleanTopic(raw: string): string {
+  const t = raw.trim().replace(/^https?:\/\/ntfy\.sh\//, "");
+  return /^[-_A-Za-z0-9]{1,63}$/.test(t) ? t : "";
+}
+
+const replyTopic = () => `${state.topic}r`; // your phone's buttons answer here, so they do not ring your phone again
+const subscribeLink = () => `${NTFY}${state.topic}`;
+
+/** Should this knock reach your phone? */
+const alertFor = (u: Urgency) => state.alerts === 2 || (state.alerts === 1 && u === 2);
+
+const showReply = () => state.reply !== null && Date.now() < state.reply.until && state.mode === "session";
+
+let qrCache = { link: "", xpm: "", px: 0 };
+function qrArt(box: number): { xpm: string; px: number } {
+  const link = subscribeLink();
+  if (qrCache.link !== link) {
+    const qr = encodeQr(link);
+    if (!qr) return { xpm: "", px: 0 };
+    const { scale, quiet, px } = qrLayout(qr.size, box);
+    qrCache = { link, xpm: qrToXpm(qr, scale, quiet), px };
+  }
+  return qrCache;
 }
 
 // --- Elements ---------------------------------------------------------------------------------------
@@ -261,13 +393,16 @@ function front(): El[] {
             timestamp: String(Math.floor(state.endAt / 1000)),
             direction: "time_left",
             show_hours: "when_non_zero",
-            font: "small",
             color: state.flash ? RED : WHITE,
             x: 17,
             y: 0,
             align: "top_left",
           };
       if (state.flash) at(title, "URGENT KNOCK", RED);
+      else if (state.mode === "session" && showReply() && state.reply) {
+        const r = state.reply;
+        at(title, REPLY[r.code].short, GREEN); // the back says for whom
+      }
       else if (state.mode === "who") at(title, `> ${state.team[state.who]}`, WHITE);
       else if (state.mode === "urgency") at(title, `> ${URGENCY[state.pick].short}`, URGENCY[state.pick].color);
       else if (state.mode === "thanks") at(title, "THANKS!", GREEN);
@@ -275,6 +410,10 @@ function front(): El[] {
       else at(title, overdue() ? "START: KNOCK" : `${state.kind === "away" ? "BACK" : "UNTIL"} ${formatHM(new Date(state.endAt))}`, DIM);
       break;
     }
+    case "phone":
+      els.push({ id: "f_icon", type: "xpmbitmap", data: icon(PHONE, state.alerts > 0 ? GREEN : DIM), x: 2, y: 2, align: "top_left" });
+      at(text("f_title", "PHONE", "small", WHITE, 17, 0, "top_left"), state.note || ALERTS[state.alerts].short, state.note ? AMBER : state.alerts > 0 ? GREEN : DIM);
+      break;
     case "summary": {
       els.push({ id: "f_icon", type: "xpmbitmap", data: icon(DOOR_OPEN, GREEN), x: 2, y: 2, align: "top_left" });
       if (n === 0) at(text("f_title", "NO KNOCKS", "small", WHITE, 17, 0, "top_left"), "OK: NEW", DIM);
@@ -355,14 +494,37 @@ function back(): El[] {
       els.push(text("b_l2", "Come on in", "small", DIM, cx, 48, "center"));
       break;
     case "setup":
-      els.push(text("b_l1", "AVAILABLE", "bold", WHITE, cx, 30, "center"));
-      els.push(text("b_l2", "Come on in", "small", DIM, cx, 48, "center"));
+      els.push(text("b_l1", "AVAILABLE", "bold", WHITE, cx, 28, "center"));
+      els.push(text("b_l2", "Come on in", "small", DIM, cx, 44, "center"));
+      els.push(text("b_l3", state.alerts > 0 ? `PHONE ALERTS: ${ALERTS[state.alerts].label}` : "HOLD OK: PHONE ALERTS", "tiny", FAINT, cx, 71, "center"));
       break;
+    case "phone": {
+      // Left, the QR code your phone scans; right, what to do and the alert level.
+      const art = qrArt(80);
+      if (art.xpm) els.push({ id: "b_qr", type: "xpmbitmap", data: art.xpm, x: Math.floor((80 - art.px) / 2), y: Math.floor((80 - art.px) / 2), align: "top_left" });
+      const bc = 115;
+      els.push(text("b_l1", "PHONE", "bold", WHITE, bc, 7, "center"));
+      els.push(text("b_l2", "Scan, then", "small", DIM, bc, 19, "center"));
+      els.push(text("b_l3", "subscribe", "small", DIM, bc, 28, "center"));
+      els.push(text("b_l4", "in ntfy", "small", DIM, bc, 37, "center"));
+      els.push(text("b_l5", ALERTS[state.alerts].label, "bold", WHITE, bc, 51, "center"));
+      els.push(text("b_l6", "START: TEST", "tiny", FAINT, bc, 64, "center"));
+      els.push(text("b_l7", "OK: DONE", "tiny", FAINT, bc, 72, "center"));
+      break;
+    }
     case "session": {
       const who = state.name ? ascii(state.name, 16).toUpperCase() : away ? "AWAY" : "IN FOCUS";
       let line2 = overdue() ? "back soon" : away ? `back at ${time}` : `until ${time}`;
       if (state.name) line2 = `${away ? "is away" : "is focusing"}, ${line2}`;
-      if (state.showNames && state.knocks.length > 0) {
+      if (showReply() && state.reply) {
+        // Your answer from the phone, for the visitor: it stays a few minutes.
+        const r = state.reply;
+        els.push(text("b_l1", r.who === OTHER ? "MESSAGE FOR YOU" : `MESSAGE FOR ${r.who.slice(0, 12)}`, "small", DIM, cx, 9, "center"));
+        els.push(text("b_l2", REPLY[r.code].screen, "bold", WHITE, cx, 23, "center"));
+        els.push(rect("b_rule", 24, 33, 100, 1, FAINT));
+        els.push(text("b_l3", "Press START", "bold", WHITE, cx, 48, "center"));
+        els.push(text("b_l4", away ? "to leave your name" : "to knock", "small", DIM, cx, 62, "center"));
+      } else if (state.showNames && state.knocks.length > 0) {
         // Compact header, then who already came: the most urgent first, then the oldest.
         els.push(text("b_l1", who, "bold", WHITE, cx, 7, "center"));
         els.push(text("b_l2", line2, "small", DIM, cx, 19, "center"));
@@ -402,6 +564,7 @@ function back(): El[] {
       const who = last && last.who !== OTHER ? last.who : "";
       let line = away ? "I'll see it when I'm back." : `I'll come by after ${time}.`;
       if (last && last.urgency === 2) line = "Marked urgent.";
+      if (last && last.s) line = last.urgency === 2 ? "Urgent: sent to my phone." : "Sent to my phone.";
       if (who.length > 12) {
         // "THANKS, <long name>!" would not fit the 148 px in bold: the name gets its own line.
         els.push(text("b_l1", "THANKS!", "bold", WHITE, cx, 16, "center"));
@@ -471,6 +634,12 @@ function main(): void {
   let endTimer: ReturnType<typeof setTimeout> | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
+  let replyTimer: ReturnType<typeof setTimeout> | null = null;
+  let noteTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let polling = false;
+  let since = "";
+  let backoffUntil = 0;
 
   const redraw = () => {
     if (!stopped) void draw().catch(report);
@@ -479,6 +648,135 @@ function main(): void {
     if (t !== null) clearTimeout(t);
     return null;
   };
+
+  // --- Phone alerts, through ntfy.sh ---------------------------------------------------------------------------------
+  const errText = (e: unknown) => String((e as { message?: unknown })?.message ?? e);
+
+  /** ntfy's publish link: a GET with the message in the query, the simplest request every firmware makes. */
+  const publishUrl = (title: string, message: string, priority: number, tags: string, actions: string) => {
+    let url = `${NTFY}${state.topic}/publish?title=${encodeURIComponent(title)}&message=${encodeURIComponent(message)}`;
+    url += `&priority=${priority}&tags=${encodeURIComponent(tags)}`;
+    if (actions) url += `&actions=${encodeURIComponent(actions)}`;
+    return url;
+  };
+
+  const send = (url: string): Promise<boolean> => {
+    if (Date.now() < backoffUntil) return Promise.resolve(false);
+    return fetch(url)
+      .then((res) => {
+        if (res.status === 429) backoffUntil = Date.now() + BACKOFF_MS;
+        // read the short answer to the end, so the connection is closed cleanly
+        return res.text().then(
+          () => res.ok,
+          () => res.ok,
+        );
+      })
+      .catch((e) => {
+        console.error(`${APP}: ntfy.sh: ${errText(e)}`);
+        return false;
+      });
+  };
+
+  const setNote = (note: string) => {
+    state.note = note;
+    noteTimer = clear(noteTimer);
+    if (note) {
+      noteTimer = setTimeout(() => {
+        noteTimer = null;
+        state.note = "";
+        redraw();
+      }, NOTE_MS);
+    }
+    redraw();
+  };
+
+  const sendTest = () => {
+    setNote("SENDING...");
+    const who = state.name ? ascii(state.name, 16) : "your desk";
+    void send(publishUrl("Knock Knock", `Phone alerts are on for ${who}. Knocks will show here.`, 3, "door,white_check_mark", "")).then((ok) => {
+      if (!stopped) setNote(ok ? "TEST SENT!" : "NO NETWORK");
+    });
+  };
+
+  /** The knock, on your phone, with three answers: tapping one posts it to the reply topic, which the bar reads. */
+  const sendAlert = (k: Knock) => {
+    const who = k.who === OTHER ? "Someone" : k.who;
+    const u = URGENCY[k.urgency];
+    const message = `${who} knocked at ${formatHM(new Date(k.at))}. ${u.label.charAt(0)}${u.label.slice(1).toLowerCase()}.`;
+    const actions = REPLY.map((r, i) => `http, ${r.label}, ${NTFY}${replyTopic()}, body=r${i}-${k.at}, clear=true`).join("; ");
+    const tags = k.urgency === 2 ? "rotating_light,door" : "door";
+    void send(publishUrl(k.who === OTHER ? "Knock knock" : `Knock knock: ${k.who}`, message, 3 + k.urgency, tags, actions)).then((ok) => {
+      if (!ok || stopped) return;
+      k.s = true;
+      save();
+      if (!since) since = String(Math.floor(k.at / 1000) - 5);
+      schedulePoll(POLL_MS);
+      redraw(); // the visitor reads "Sent to my phone."
+    });
+  };
+
+  /** Knocks sent to your phone in the last 30 minutes and not answered yet: while there is one, the bar listens. */
+  const waiting = () => state.knocks.some((k) => k.s === true && k.r === undefined && Date.now() - k.at < WAIT_REPLY_MS);
+
+  const schedulePoll = (ms: number) => {
+    if (stopped) return;
+    pollTimer = clear(pollTimer);
+    pollTimer = setTimeout(poll, ms);
+  };
+
+  const onReply = (body: string) => {
+    const m = /^r([0-9])-([0-9]+)$/.exec(body.trim());
+    if (!m) return;
+    const code = Number(m[1]);
+    const at = Number(m[2]);
+    if (code >= REPLY.length) return;
+    const k = state.knocks.find((x) => x.at === at);
+    if (!k) return;
+    k.r = code;
+    save();
+    state.reply = { who: k.who, code, until: Date.now() + REPLY_MS };
+    replyTimer = clear(replyTimer);
+    replyTimer = setTimeout(() => {
+      replyTimer = null;
+      redraw();
+    }, REPLY_MS);
+  };
+
+  function poll(): void {
+    pollTimer = null;
+    if (stopped || polling || !waiting()) return;
+    const now = Date.now();
+    if (now < backoffUntil) return schedulePoll(backoffUntil - now);
+    polling = true;
+    fetch(`${NTFY}${replyTopic()}/json?poll=1&since=${since}`)
+      .then((res) => {
+        if (res.status === 429) {
+          backoffUntil = Date.now() + BACKOFF_MS;
+          return "";
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status} from ntfy.sh`);
+        return res.text();
+      })
+      .then((body) => {
+        for (const line of body.split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const ev = JSON.parse(line) as { id?: unknown; event?: unknown; message?: unknown };
+            if (ev.event !== "message" || typeof ev.id !== "string") continue;
+            since = ev.id;
+            if (typeof ev.message === "string") onReply(ev.message);
+          } catch {
+            // a broken line: skip it
+          }
+        }
+      })
+      .catch((e) => console.error(`${APP}: ntfy.sh: ${errText(e)}`))
+      .then(() => {
+        polling = false;
+        redraw();
+        schedulePoll(POLL_MS);
+      });
+  }
 
   const toSummary = () => {
     endTimer = clear(endTimer);
@@ -505,6 +803,8 @@ function main(): void {
 
   const startSession = () => {
     state.knocks = [];
+    state.reply = null;
+    since = "";
     state.endAt = Date.now() + state.minutes * 60000;
     state.mode = "session";
     state.flash = false;
@@ -536,9 +836,11 @@ function main(): void {
   };
 
   const sendKnock = () => {
-    state.knocks.push({ at: Date.now(), who: state.team[state.who], urgency: state.pick });
+    const knock: Knock = { at: Date.now(), who: state.team[state.who], urgency: state.pick };
+    state.knocks.push(knock);
     if (state.knocks.length > MAX_KNOCKS) state.knocks.shift();
     save();
+    if (alertFor(knock.urgency)) sendAlert(knock);
     state.mode = "thanks";
     idleTimer = clear(idleTimer);
     idleTimer = setTimeout(toSession, THANKS_MS);
@@ -559,11 +861,15 @@ function main(): void {
     endTimer = clear(endTimer);
     idleTimer = clear(idleTimer);
     flashTimer = clear(flashTimer);
+    replyTimer = clear(replyTimer);
+    noteTimer = clear(noteTimer);
+    pollTimer = clear(pollTimer);
     void device.DisplayClear({ application_name: APP } as never).catch(report);
     setTimeout(unbind, 0);
   };
 
   const hadState = restore();
+  restorePhone();
   void loadValues()
     .then((values) => {
       const v: SettingsValues = values ?? {};
@@ -574,7 +880,18 @@ function main(): void {
       state.team = [...parseTeam(typeof v.team === "string" ? v.team : DEFAULT_TEAM), OTHER];
       // The settings' length is the default; once you have picked one, the last length you used wins.
       if (!hadState && typeof v.minutes === "number") state.minutes = Math.max(MIN_MINUTES, Math.min(MAX_MINUTES, v.minutes));
+      const own = cleanTopic(typeof v.phone_topic === "string" ? v.phone_topic : "");
+      if (own) {
+        state.topic = own;
+        state.ownTopic = true;
+      }
       if (state.mode === "session") armEnd();
+      if (waiting()) {
+        // the app was closed while a knock waited for your answer: listen again, for answers given since
+        const first = state.knocks.find((k) => k.s === true && k.r === undefined);
+        if (first) since = String(Math.floor(first.at / 1000) - 5);
+        schedulePoll(1000);
+      }
       redraw();
     })
     .catch(report);
@@ -591,8 +908,35 @@ function main(): void {
         } else if (event.key === "ok" && isShort) {
           state.kind = state.kind === "focus" ? "away" : "focus";
           redraw();
+        } else if (event.key === "ok" && "action" in event && event.action === "long") {
+          state.mode = "phone";
+          state.note = "";
+          redraw();
         } else if (event.key === "start" && isShort) startSession();
         else if (event.key === "back" && isShort) quit();
+        break;
+      case "phone":
+        if (event.key === "encoder") {
+          state.alerts = wrap(state.alerts + event.delta, ALERTS.length) as Alerts;
+          savePhone();
+          setNote("");
+        } else if (event.key === "start" && isShort) {
+          if (state.alerts === 0) {
+            state.alerts = 2; // a test turns alerts on: you are setting them up
+            savePhone();
+          }
+          sendTest();
+        } else if (event.key === "ok" && "action" in event && event.action === "long" && !state.ownTopic) {
+          // someone else scanned the code: a new secret topic, then scan again
+          state.topic = newTopic();
+          savePhone();
+          setNote("NEW LINK");
+        } else if ((event.key === "ok" || event.key === "back") && isShort) {
+          noteTimer = clear(noteTimer);
+          state.note = "";
+          state.mode = "setup";
+          redraw();
+        }
         break;
       case "session":
         if (tap || event.key === "encoder") beginKnock(); // a visitor who turns the wheel first is welcome too

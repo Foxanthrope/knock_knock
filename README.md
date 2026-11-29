@@ -22,6 +22,8 @@ Headphones on, someone walks up, hesitates and leaves. Or you are in a meeting a
 | ...and how urgent | ![Front: Urgent selected](docs/front-urgency.png) | ![Back: How urgent? Can wait, Today, Urgent](docs/back-urgency.png) |
 | Thanks | ![Front: urgent knock flash](docs/front-thanks.png) | ![Back: Thanks, Bob! Marked urgent](docs/back-thanks.png) |
 | Who already came | ![Front: 3 knocks](docs/front-list.png) | ![Back: list of visitors, most urgent first](docs/back-list.png) |
+| Phone alerts: hold OK, scan, subscribe in ntfy | ![Front: phone, every knock](docs/front-phone.png) | ![Back: QR code, scan then subscribe in ntfy, ALL](docs/back-phone.png) |
+| Your answer from the phone, for the visitor | ![Front: in 10 min](docs/front-reply.png) | ![Back: message for Alice, in 10 minutes](docs/back-reply.png) |
 | You are back | ![Front: 3 knocks, Bob 16:46](docs/front-summary.png) | ![Back: summary with names, times and urgency](docs/back-summary.png) |
 
 *The screenshots use demo names.*
@@ -40,6 +42,24 @@ Headphones on, someone walks up, hesitates and leaves. Or you are in a meeting a
 
 The choice shows on **both displays**: the big list on the back for someone in the room, and the name on the front for someone standing at your desk.
 
+## Phone alerts (new in 0.2)
+
+Step away from your desk and still know who came. Before a session, **hold OK**: the back shows a QR code.
+
+1. Scan it with your phone and subscribe in the free **ntfy** app ([Android](https://play.google.com/store/apps/details?id=io.heckel.ntfy), [iPhone](https://apps.apple.com/app/ntfy/id1625396347), or in the browser).
+2. Turn the wheel to choose **Every knock**, **Urgent only** or **Off**, and press **Start** to send a test.
+3. Press **OK**. That's it.
+
+Each knock then rings your phone: *BOB knocked at 14:32. Urgent.* The notification has three buttons, **On my way**, **In 10 min** and **Later today**. Tap one and the bar shows it on the back for the visitor, *MESSAGE FOR BOB: ON MY WAY!*, and on the front, for a few minutes. The visitor also reads *Sent to my phone.* when they knock.
+
+| On the lock screen | In the ntfy app |
+| :---: | :---: |
+| ![Three knock notifications from Knock Knock on an Android phone: Bob, someone, and Chloe marked urgent](docs/phone-notifications.jpg) | ![The ntfy app with each knock and its three answer buttons, On my way, In 10 min, Later today](docs/phone-app.jpg) |
+
+*Screenshots from a Samsung phone with a real BUSY Bar.*
+
+How it works: the bar sends each knock to [ntfy.sh](https://ntfy.sh), a free, open-source notification relay, on a secret topic it made (*knock* and 12 random letters). Your phone's buttons answer on a second topic, which the bar reads every 10 seconds while a knock waits for your answer, for 30 minutes at most. Only a name, an urgency and a time are sent; ntfy.sh deletes them after 12 hours. Anyone who knows the topic can read it, so keep the QR code to yourself: hold OK again on the phone screen to make a new one. Prefer your own topic? Write it in the settings.
+
 ## What you see
 
 - **During the session**: the time left and a quiet knock count on the front, colored by the most urgent knock. An urgent knock flashes the front red for a few seconds.
@@ -50,7 +70,8 @@ The choice shows on **both displays**: the big list on the back for someone in t
 
 | When | Wheel | Start | OK | Back |
 | --- | --- | --- | --- | --- |
-| Before a session | Session length (5 to 240 min) | Begin | Switch Focus / Away | Quit |
+| Before a session | Session length (5 to 240 min) | Begin | Switch Focus / Away (hold: phone alerts) | Quit |
+| Phone alerts | Every knock / Urgent only / Off | Send a test | Done (hold: new secret link) | Done |
 | During a session | A teammate knocks | A teammate knocks | A teammate knocks | End the session (you are back) |
 | While knocking | Choose | Confirm | Confirm | Cancel |
 | After a session | Go through the knocks | New session | Clear the list | Quit |
@@ -65,11 +86,12 @@ A teammate who walks away in the middle of a knock is cancelled after 20 seconds
 - **Flash on urgent knocks**: turn it off to see urgent knocks only in the count.
 - **Show the knock count during a session**: turn it off to see knocks only at the end, for the deepest focus.
 - **Show the visitors on the back**: turn it off to keep names and urgency off the display the room can see.
+- **Phone alerts topic**: leave it empty and the bar makes a secret one. Or write your own ntfy topic (letters, digits, - and _).
 
 ## Good to know
 
 - **Survives a slip.** The session and its knocks are kept on the bar: if the app is closed by mistake, opening it again picks the session up where it was.
-- **Works offline.** No account, no network: names and knocks stay on your bar.
+- **Works offline.** No account needed, and without phone alerts nothing leaves your bar. Phone alerts need Wi-Fi.
 - **Its own sessions.** Knock Knock runs its own focus and away sessions so the displays stay visible to your teammates; the BUSY Bar's built-in Busy mode hides app screens.
 
 ## Build from source
@@ -88,7 +110,8 @@ npm run app:install  # install it on a BUSY Bar connected by USB
 Project layout:
 
 ```text
-src/main.ts            the app: sessions, knocks, both displays, controls
+src/main.ts            the app: sessions, knocks, both displays, controls, phone alerts
+src/qr.ts              a small QR code encoder for the phone link
 src/appmeta/           manifest, settings form and icons
 ```
 
